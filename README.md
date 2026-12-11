@@ -87,6 +87,8 @@ docker compose up -d --build
 3. **重要操作の再認証層（`app/main.py`）**：`POST /api/me/bank`（振込先口座）と `POST /api/me/email`（メールアドレス）で、`current_password` による本人の再確認を必須にし、無い・誤りのときは変更せずに `403` を返すこと。
 4. **運用・監視層（`app/main.py`）**：セッションの端末ID（ログイン時に `lab_sessions.device_id` へ記録）とリクエストの `lab_device` Cookie が食い違ったら、そのセッションを無効化して `401` を返し、`security_events` に記録すること。重要操作（許可・拒否の両方）も `security_events` に記録し、氏名・メールアドレス・口座番号・トークンなどの値は書かないこと。
 
+修正したら、**必ず `docker compose down -v` してから `docker compose up -d --build` で作り直してください**。`gateway/nginx.conf` はバインドマウントのため `up -d --build` だけでは Nginx のコンテナが作り直されず古い設定のまま動くことがあり、`db/init.sql` はデータベースのボリュームを作る初回にしか反映されません。
+
 ### 3. 停止・ブランチ切り替え・答え合わせ
 
 `main` と `solution` は Compose プロジェクト名を分けています（`jusnity-lab-d54-main` / `jusnity-lab-d54-solution`）が、ホストのポートは同じです。**ブランチを切り替える前に必ず現在のブランチ側で `docker compose down -v` を実行してください**。
@@ -98,6 +100,8 @@ docker compose up -d --build
 ./scripts/verify_fixed.sh
 docker compose down -v
 ```
+
+`verify_fixed.sh` は `solution` の実装を前提にした厳密検証です（`/ready` の `variant` が `hardened-solution` であること、応答 JSON の完全一致、`security_events` の行の完全一致を確かめます）。そのため、**自分で直した `main` の確認には使えません**。自分の修正は、`reproduce.sh` が終了コード 1 で止まるようになったこと（不具合が再現しなくなったこと。ただし最初に再現しなかった検査で止まるため、残りの層は確かめません）に加えて、上の4観点を1つずつ `curl` などで確かめてください。
 
 ## 関連リンク（Jusnity）
 
