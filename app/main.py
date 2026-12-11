@@ -1,0 +1,261 @@
+"""教材用ポイント口座ポータル（架空データ・ローカル演習専用）。
+
+main ブランチは「メンテナンス時のキャッシュ設定の誤り」で利用者どうしの
+画面と接続情報（セッション Cookie）が入れ替わる構成を、教材用に再現している。
+"""
+
+import hashlib
+import hmac
+import os
+import re
+import secrets
+from html import escape
+
+import psycopg
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from psycopg.rows import dict_row
+from pydantic import BaseModel, Field
+
+DATABASE_URL = os.environ["DATABASE_URL"]
+SERVICE_ID = "jusnity-session-portal-lab"
+VARIANT = "vulnerable-main"
+
+SESSION_COOKIE = "lab_session"
+DEVICE_COOKIE = "lab_device"
+SESSION_MAX_AGE = 1800
+DEVICE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+
+# 「表示の高速化」のためのメンテナンスで入った設定（教材用の誤り）：
+# ログイン後の個人ページにも、共有キャッシュへの保存を許す値を付けている。
+PERSONAL_CACHE_CONTROL = "public, max-age=30"
+PUBLIC_CACHE_CONTROL = "public, max-age=30"
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+
+def db():
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row, autocommit=True)
+
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def password_ok(account: dict, password) -> bool:
+    if not isinstance(password, str) or not password:
+        return False
+    calc = hashlib.sha256(f"{account['password_salt']}:{password}".encode("utf-8")).hexdigest()
+    return hmac.compare_digest(calc.encode("ascii"), account["password_sha256"].encode("ascii"))
+
+
+def personal_headers(resp):
+    resp.headers["Cache-Control"] = PERSONAL_CACHE_CONTROL
+    return resp
+
+
+def renew_session_cookie(resp, token: str):
+    # アクセスのたびに有効期限を延ばすため、同じトークンの Cookie を再発行する
+    resp.set_cookie(SESSION_COOKIE, token, max_age=SESSION_MAX_AGE, httponly=True, samesite="lax", path="/")
+    return resp
+
+
+def load_account(conn, account_id: int) -> dict | None:
+    return conn.execute(
+        "SELECT account_id, login_id, password_salt, password_sha256, display_name, name_kana, email, phone,"
+        " bank_name, branch_name, account_number, money_balance FROM lab_accounts WHERE account_id = %s",
+        (account_id,),
+    ).fetchone()
+
+
+def load_session(conn, request: Request):
+    """Cookie のトークンからセッションを引く。戻り値は (session_row, token) か (None, None)。"""
+    token = request.cookies.get(SESSION_COOKIE)
+    if not token:
+        return None, None
+    row = conn.execute(
+        "SELECT session_id, account_id, device_id FROM lab_sessions"
+        " WHERE token_hash = %s AND revoked_at IS NULL AND expires_at > now()",
+        (token_hash(token),),
+    ).fetchone()
+    if not row:
+        return None, None
+    # 監視の欠落（教材用）：ログイン時に記録した端末ID（device_id）と、
+    # 今回のリクエストの端末ID（lab_device Cookie）を照合していない。
+    conn.execute(
+        "UPDATE lab_sessions SET last_seen_at = now(), expires_at = now() + interval '30 minutes'"
+        " WHERE session_id = %s",
+        (row["session_id"],),
+    )
+    return row, token
+
+
+def public_profile(acc: dict) -> dict:
+    return {
+        "account_id": acc["account_id"],
+        "display_name": acc["display_name"],
+        "name_kana": acc["name_kana"],
+        "email": acc["email"],
+        "phone": acc["phone"],
+        "bank": {
+            "bank_name": acc["bank_name"],
+            "branch_name": acc["branch_name"],
+            "account_number": acc["account_number"],
+        },
+        "money_balance": acc["money_balance"],
+    }
+
+
+def unauthenticated_json():
+    return personal_headers(JSONResponse({"detail": "authentication_required"}, status_code=401))
+
+
+@app.get("/ready")
+def ready():
+    with db() as conn:
+        n = conn.execute("SELECT count(*) AS n FROM lab_accounts").fetchone()["n"]
+    resp = JSONResponse({"service": SERVICE_ID, "variant": VARIANT, "accounts_seeded": n})
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+@app.get("/", response_class=HTMLResponse)
+def top():
+    html = (
+        "<!doctype html><html lang='ja'><head><meta charset='utf-8'><title>Lab Point Portal</title></head><body>"
+        "<h1>Lab Point Portal（教材用・架空）</h1>"
+        "<p><a href='/campaigns'>キャンペーン一覧</a> ／ <a href='/mypage'>マイページ</a></p>"
+        "</body></html>"
+    )
+    resp = HTMLResponse(html)
+    resp.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
+    return resp
+
+
+@app.get("/campaigns")
+def campaigns():
+    with db() as conn:
+        rows = conn.execute("SELECT campaign_id, title, period FROM lab_campaigns ORDER BY campaign_id").fetchall()
+    resp = JSONResponse({"items": rows})
+    resp.headers["Cache-Control"] = PUBLIC_CACHE_CONTROL
+    return resp
+
+
+class LoginIn(BaseModel):
+    login_id: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+
+
+@app.post("/auth/login")
+def login(body: LoginIn, request: Request):
+    with db() as conn:
+        acc = conn.execute(
+            "SELECT account_id, password_salt, password_sha256, display_name FROM lab_accounts WHERE login_id = %s",
+            (body.login_id,),
+        ).fetchone()
+        if not acc or not password_ok(acc, body.password):
+            return personal_headers(JSONResponse({"detail": "invalid_credentials"}, status_code=401))
+        device = request.cookies.get(DEVICE_COOKIE, "")
+        if not DEVICE_RE.fullmatch(device):
+            device = secrets.token_urlsafe(18)
+        token = secrets.token_urlsafe(32)
+        conn.execute(
+            "INSERT INTO lab_sessions (token_hash, account_id, device_id, expires_at)"
+            " VALUES (%s, %s, %s, now() + interval '30 minutes')",
+            (token_hash(token), acc["account_id"], device),
+        )
+    resp = JSONResponse({"ok": True, "display_name": acc["display_name"]})
+    resp.set_cookie(DEVICE_COOKIE, device, max_age=31536000, httponly=True, samesite="lax", path="/")
+    renew_session_cookie(resp, token)
+    return personal_headers(resp)
+
+
+@app.post("/auth/logout")
+def logout(request: Request):
+    token = request.cookies.get(SESSION_COOKIE)
+    if token:
+        with db() as conn:
+            conn.execute("UPDATE lab_sessions SET revoked_at = now() WHERE token_hash = %s", (token_hash(token),))
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(SESSION_COOKIE, path="/")
+    return personal_headers(resp)
+
+
+@app.get("/mypage", response_class=HTMLResponse)
+def mypage(request: Request):
+    with db() as conn:
+        sess, token = load_session(conn, request)
+        if not sess:
+            return personal_headers(HTMLResponse("<p>ログインしてください。</p>", status_code=401))
+        acc = load_account(conn, sess["account_id"])
+    p = public_profile(acc)
+    rows = [
+        ("氏名", p["display_name"]),
+        ("カナ", p["name_kana"]),
+        ("メールアドレス", p["email"]),
+        ("電話番号", p["phone"]),
+        ("振込先口座", f"{p['bank']['bank_name']} {p['bank']['branch_name']} 普通 {p['bank']['account_number']}"),
+        ("残高", f"{p['money_balance']} pt"),
+    ]
+    body = "".join(f"<tr><th>{escape(k)}</th><td>{escape(str(v))}</td></tr>" for k, v in rows)
+    html = (
+        "<!doctype html><html lang='ja'><head><meta charset='utf-8'><title>マイページ</title></head><body>"
+        f"<h1>マイページ</h1><table id='profile' data-account-id='{p['account_id']}'>{body}</table>"
+        "</body></html>"
+    )
+    resp = HTMLResponse(html)
+    renew_session_cookie(resp, token)
+    return personal_headers(resp)
+
+
+@app.get("/api/me")
+def api_me(request: Request):
+    with db() as conn:
+        sess, token = load_session(conn, request)
+        if not sess:
+            return unauthenticated_json()
+        acc = load_account(conn, sess["account_id"])
+    resp = JSONResponse({"account": public_profile(acc)})
+    renew_session_cookie(resp, token)
+    return personal_headers(resp)
+
+
+class BankIn(BaseModel):
+    bank_name: str = Field(min_length=1, max_length=40)
+    branch_name: str = Field(min_length=1, max_length=40)
+    account_number: str = Field(pattern=r"^[0-9]{7}$")
+    # 画面からは送られてくるが、サーバー側で照合していない（教材用の欠落）
+    current_password: str | None = Field(default=None, max_length=128)
+
+
+class EmailIn(BaseModel):
+    email: str = Field(pattern=r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,120}$")
+    current_password: str | None = Field(default=None, max_length=128)
+
+
+@app.post("/api/me/bank")
+def update_bank(body: BankIn, request: Request):
+    with db() as conn:
+        sess, _ = load_session(conn, request)
+        if not sess:
+            return unauthenticated_json()
+        # 重要操作なのに、本人の再確認（再認証）をしていない
+        conn.execute(
+            "UPDATE lab_accounts SET bank_name = %s, branch_name = %s, account_number = %s, updated_at = now()"
+            " WHERE account_id = %s",
+            (body.bank_name, body.branch_name, body.account_number, sess["account_id"]),
+        )
+    return personal_headers(JSONResponse({"ok": True, "updated": "bank_account"}))
+
+
+@app.post("/api/me/email")
+def update_email(body: EmailIn, request: Request):
+    with db() as conn:
+        sess, _ = load_session(conn, request)
+        if not sess:
+            return unauthenticated_json()
+        conn.execute(
+            "UPDATE lab_accounts SET email = %s, updated_at = now() WHERE account_id = %s",
+            (body.email, sess["account_id"]),
+        )
+    return personal_headers(JSONResponse({"ok": True, "updated": "email"}))
