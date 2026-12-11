@@ -21,8 +21,8 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱な構成のみ** ＋ `scripts/reproduce.sh` | 不具合の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
-| `solution` | **多層修正済み構成 ＋ 厳密検証スクリプト** `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `main` | **脆弱な構成のみ** ＋ `scripts/reproduce.sh` | 不具合の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
+| `solution`（現在） | **多層修正済み構成 ＋ 厳密検証スクリプト** `scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
 
 ## 構成図（`main` ブランチ）
 
@@ -42,6 +42,17 @@ app の問題（教材用）
   ・ログイン時に記録した端末ID（lab_device）と、以後のリクエストの端末IDを照合しない
   ・重要操作やセッションの異常を security_events に一切記録しない
 ```
+
+## `solution` ブランチで直したこと
+
+| 層 | 変更したファイル | 修正の中身 | `verify_fixed.sh` で確かめること（1層でも戻すと落ちる） |
+|---|---|---|---|
+| 1. 構成・キャッシュ設定 | `gateway/nginx.conf` | 既定はキャッシュしない。公開ページ `/campaigns` だけを許可リストでキャッシュし、`lab_session` Cookie 付きのリクエストは `proxy_cache_bypass`・`proxy_no_cache`、`Set-Cookie` を含む応答も保存しない。`proxy_ignore_headers` を撤去 | 公開ページは MISS→HIT（キャッシュ自体は動く正の対照）。同じ URL を A→B→未ログインの順に開いても B・未ログインに A の画面・Cookie が返らない。Cookie 付きは BYPASS で保存されない。公開ポートは gateway の `127.0.0.1` だけ |
+| 2. アプリ応答ヘッダー | `app/main.py` | 個人ページ・個人 API・ログイン応答・401/403 に `Cache-Control: no-store`（＋`Pragma: no-cache`、`Vary: Cookie`） | ゲートウェイを通さず app コンテナ内から直接確かめる（ゲートウェイ側の修正に頼らない） |
+| 3. 重要操作の再認証（教材として足した関連対策） | `app/main.py` | 振込先口座・メールアドレスの変更で `current_password` を照合し、無い・誤り・他人のパスワードは `403 reauthentication_required` | 未ログイン 401、無い・誤り・他人のパスワードで 403 かつ DB 不変、正しいパスワードで 200 かつ DB 更新 |
+| 4. 運用・監視 | `app/main.py` | セッションの端末ID と `lab_device` Cookie を照合し、食い違い・欠落でセッションを無効化して `401 session_anomaly_detected`。重要操作（許可・拒否）と異常を `security_events` に値を含めず記録 | 別端末・端末ID欠落で 401 と無効化、新しいログインは正常。`security_events` の行が要求と1対1で一致し、氏名・連絡先・口座番号・パスワード・トークン・端末IDを含まない。期間中の重要操作の洗い出しと全セッション無効化（全員ログアウト）の手順も確かめる |
+
+教材の範囲：端末ID（`lab_device` Cookie）の照合は「Cookie だけが別の端末に渡った」場合を検知する一例で、端末ID ごと盗まれた場合は検知できません。パスワードの保存方式（salt 付き SHA-256）は教材用の簡略化です。通知（メール・チャット等への送信）は実装しておらず、`security_events` への記録までを扱います。
 
 ## 公式発表の事実と教材用に創作した実装の境界
 

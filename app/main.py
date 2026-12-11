@@ -1,7 +1,8 @@
 """教材用ポイント口座ポータル（架空データ・ローカル演習専用）。
 
-main ブランチは「メンテナンス時のキャッシュ設定の誤り」で利用者どうしの
-画面と接続情報（セッション Cookie）が入れ替わる構成を、教材用に再現している。
+solution ブランチは、main の「キャッシュ設定の誤りで画面と接続情報が入れ替わる」構成に対し、
+応答ヘッダー（no-store）・重要操作の再認証・セッションの端末照合と記録を加えた修正版。
+（ゲートウェイ側のキャッシュ設定の修正は gateway/nginx.conf）
 """
 
 import hashlib
@@ -19,16 +20,15 @@ from pydantic import BaseModel, Field
 
 DATABASE_URL = os.environ["DATABASE_URL"]
 SERVICE_ID = "jusnity-session-portal-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 
 SESSION_COOKIE = "lab_session"
 DEVICE_COOKIE = "lab_device"
 SESSION_MAX_AGE = 1800
 DEVICE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 
-# 「表示の高速化」のためのメンテナンスで入った設定（教材用の誤り）：
-# ログイン後の個人ページにも、共有キャッシュへの保存を許す値を付けている。
-PERSONAL_CACHE_CONTROL = "public, max-age=30"
+# [層2] ログイン後の個人ページ・個人 API・ログイン応答は、どのキャッシュにも保存させない。
+PERSONAL_CACHE_CONTROL = "no-store"
 PUBLIC_CACHE_CONTROL = "public, max-age=30"
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -51,7 +51,25 @@ def password_ok(account: dict, password) -> bool:
 
 def personal_headers(resp):
     resp.headers["Cache-Control"] = PERSONAL_CACHE_CONTROL
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Vary"] = "Cookie"
     return resp
+
+
+def record_event(conn, account_id, session_id, event_type: str, target: str, decision: str):
+    """[層4] security_events に記録する。氏名・メール・口座番号・トークン・端末IDの値は書かない。"""
+    conn.execute(
+        "INSERT INTO security_events (account_id, session_id, event_type, target, decision)"
+        " VALUES (%s, %s, %s, %s, %s)",
+        (account_id, session_id, event_type, target, decision),
+    )
+
+
+def device_mismatch(row: dict, request: Request) -> bool:
+    presented = request.cookies.get(DEVICE_COOKIE, "")
+    if not DEVICE_RE.fullmatch(presented):
+        return True
+    return not hmac.compare_digest(presented.encode("ascii"), row["device_id"].encode("ascii"))
 
 
 def renew_session_cookie(resp, token: str):
@@ -68,8 +86,14 @@ def load_account(conn, account_id: int) -> dict | None:
     ).fetchone()
 
 
+ANOMALY = "anomaly"
+
+
 def load_session(conn, request: Request):
-    """Cookie のトークンからセッションを引く。戻り値は (session_row, token) か (None, None)。"""
+    """Cookie のトークンからセッションを引く。
+
+    戻り値は (session_row, token)、(None, None)（未ログイン）、(ANOMALY, None)（端末の食い違いで無効化）。
+    """
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
         return None, None
@@ -80,8 +104,12 @@ def load_session(conn, request: Request):
     ).fetchone()
     if not row:
         return None, None
-    # 監視の欠落（教材用）：ログイン時に記録した端末ID（device_id）と、
-    # 今回のリクエストの端末ID（lab_device Cookie）を照合していない。
+    # [層4] ログイン時に記録した端末IDと、今回のリクエストの端末IDを照合する。
+    # 食い違ったら、そのセッションを無効化して記録する（別の端末に Cookie が渡った疑い）。
+    if device_mismatch(row, request):
+        conn.execute("UPDATE lab_sessions SET revoked_at = now() WHERE session_id = %s", (row["session_id"],))
+        record_event(conn, row["account_id"], row["session_id"], "session_device_mismatch", "session", "denied_revoked")
+        return ANOMALY, None
     conn.execute(
         "UPDATE lab_sessions SET last_seen_at = now(), expires_at = now() + interval '30 minutes'"
         " WHERE session_id = %s",
@@ -108,6 +136,26 @@ def public_profile(acc: dict) -> dict:
 
 def unauthenticated_json():
     return personal_headers(JSONResponse({"detail": "authentication_required"}, status_code=401))
+
+
+def anomaly_json():
+    resp = JSONResponse({"detail": "session_anomaly_detected"}, status_code=401)
+    resp.delete_cookie(SESSION_COOKIE, path="/")
+    return personal_headers(resp)
+
+
+def require_reauth(conn, sess: dict, current_password, target: str) -> bool:
+    """[層3] 重要操作の前に、本人のパスワードで再確認する。結果は許可・拒否とも記録する。"""
+    account = load_account(conn, sess["account_id"])
+    if not account or not password_ok(account, current_password):
+        record_event(conn, sess["account_id"], sess["session_id"], "sensitive_change", target, "denied_reauth")
+        return False
+    record_event(conn, sess["account_id"], sess["session_id"], "sensitive_change", target, "allowed")
+    return True
+
+
+def reauth_required_json():
+    return personal_headers(JSONResponse({"detail": "reauthentication_required"}, status_code=403))
 
 
 @app.get("/ready")
@@ -185,6 +233,10 @@ def logout(request: Request):
 def mypage(request: Request):
     with db() as conn:
         sess, token = load_session(conn, request)
+        if sess == ANOMALY:
+            resp = HTMLResponse("<p>セッションの異常を検知したため、ログアウトしました。</p>", status_code=401)
+            resp.delete_cookie(SESSION_COOKIE, path="/")
+            return personal_headers(resp)
         if not sess:
             return personal_headers(HTMLResponse("<p>ログインしてください。</p>", status_code=401))
         acc = load_account(conn, sess["account_id"])
@@ -212,6 +264,8 @@ def mypage(request: Request):
 def api_me(request: Request):
     with db() as conn:
         sess, token = load_session(conn, request)
+        if sess == ANOMALY:
+            return anomaly_json()
         if not sess:
             return unauthenticated_json()
         acc = load_account(conn, sess["account_id"])
@@ -224,7 +278,7 @@ class BankIn(BaseModel):
     bank_name: str = Field(min_length=1, max_length=40)
     branch_name: str = Field(min_length=1, max_length=40)
     account_number: str = Field(pattern=r"^[0-9]{7}$")
-    # 画面からは送られてくるが、サーバー側で照合していない（教材用の欠落）
+    # [層3] サーバー側で照合する（無い・誤りなら変更しない）
     current_password: str | None = Field(default=None, max_length=128)
 
 
@@ -237,9 +291,12 @@ class EmailIn(BaseModel):
 def update_bank(body: BankIn, request: Request):
     with db() as conn:
         sess, _ = load_session(conn, request)
+        if sess == ANOMALY:
+            return anomaly_json()
         if not sess:
             return unauthenticated_json()
-        # 重要操作なのに、本人の再確認（再認証）をしていない
+        if not require_reauth(conn, sess, body.current_password, "bank_account"):
+            return reauth_required_json()
         conn.execute(
             "UPDATE lab_accounts SET bank_name = %s, branch_name = %s, account_number = %s, updated_at = now()"
             " WHERE account_id = %s",
@@ -252,8 +309,12 @@ def update_bank(body: BankIn, request: Request):
 def update_email(body: EmailIn, request: Request):
     with db() as conn:
         sess, _ = load_session(conn, request)
+        if sess == ANOMALY:
+            return anomaly_json()
         if not sess:
             return unauthenticated_json()
+        if not require_reauth(conn, sess, body.current_password, "email"):
+            return reauth_required_json()
         conn.execute(
             "UPDATE lab_accounts SET email = %s, updated_at = now() WHERE account_id = %s",
             (body.email, sess["account_id"]),
