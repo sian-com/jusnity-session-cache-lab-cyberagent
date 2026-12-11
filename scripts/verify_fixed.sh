@@ -203,10 +203,18 @@ for method, path, cookie, body, want, marker in cases:
     ok, cc = no_store(h)
     if st != want or marker not in b or not ok:
         sys.exit(f"FAIL: direct {method} {path} status={st} (want {want}) cache-control='{cc}'")
+# 入力検証エラー（422）も no-store で、送った値（長すぎるパスワード・不正な口座番号）を応答に含めない
+probe_pw = "probe-" + secrets.token_hex(70)
+probe_acct = "x" + secrets.token_hex(5)
+st, h, b = call("POST", "/api/me/bank", ck, {"bank_name": "x", "branch_name": "y", "account_number": probe_acct,
+                                             "current_password": probe_pw})
+ok, cc = no_store(h)
+if st != 422 or not ok or probe_pw in b or probe_acct in b or '"input"' in b:
+    sys.exit(f"FAIL: direct 422 validation error should be no-store and must not echo the input (status={st}, cache-control='{cc}')")
 st, h, b = call("GET", "/campaigns")
 if st != 200 or "public" not in (h.get("Cache-Control") or ""):
     sys.exit("FAIL: public /campaigns should keep its public Cache-Control (route-specific headers)")
-print("PASS [2]: login, /mypage, /api/me, 401 and 403 responses carry Cache-Control: no-store directly from the app; /campaigns stays public.")
+print("PASS [2]: login, /mypage, /api/me, 401, 403 and 422 responses carry Cache-Control: no-store directly from the app (422 without echoing input); /campaigns stays public.")
 PY
 
 start_max_id="$(psql_q "SELECT coalesce(max(event_id), 0) FROM security_events;")"

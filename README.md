@@ -48,11 +48,11 @@ app の問題（教材用）
 | 層 | 変更したファイル | 修正の中身 | `verify_fixed.sh` で確かめること（1層でも戻すと落ちる） |
 |---|---|---|---|
 | 1. 構成・キャッシュ設定 | `gateway/nginx.conf` | 既定はキャッシュしない。公開ページ `/campaigns` だけを許可リストでキャッシュし、`lab_session` Cookie 付きのリクエストは `proxy_cache_bypass`・`proxy_no_cache`、`Set-Cookie` を含む応答も保存しない。`proxy_ignore_headers` を撤去 | 公開ページは MISS→HIT（キャッシュ自体は動く正の対照）。同じ URL を A→B→未ログインの順に開いても B・未ログインに A の画面・Cookie が返らない。Cookie 付きは BYPASS で保存されない。公開ポートは gateway の `127.0.0.1` だけ |
-| 2. アプリ応答ヘッダー | `app/main.py` | 個人ページ・個人 API・ログイン応答・401/403 に `Cache-Control: no-store`（＋`Pragma: no-cache`、`Vary: Cookie`） | ゲートウェイを通さず app コンテナ内から直接確かめる（ゲートウェイ側の修正に頼らない） |
+| 2. アプリ応答ヘッダー | `app/main.py` | 個人ページ・個人 API・ログイン応答・401/403/422 に `Cache-Control: no-store`（＋`Pragma: no-cache`、`Vary: Cookie`） | ゲートウェイを通さず app コンテナ内から直接確かめる（ゲートウェイ側の修正に頼らない） |
 | 3. 重要操作の再認証（教材として足した関連対策） | `app/main.py` | 振込先口座・メールアドレスの変更で `current_password` を照合し、無い・誤り・他人のパスワードは `403 reauthentication_required` | 未ログイン 401、無い・誤り・他人のパスワードで 403 かつ DB 不変、正しいパスワードで 200 かつ DB 更新 |
 | 4. 運用・監視 | `app/main.py` | セッションの端末ID と `lab_device` Cookie を照合し、食い違い・欠落でセッションを無効化して `401 session_anomaly_detected`。重要操作（許可・拒否）と異常を `security_events` に値を含めず記録 | 別端末・端末ID欠落で 401 と無効化、新しいログインは正常。`security_events` の行が要求と1対1で一致し、氏名・連絡先・口座番号・パスワード・トークン・端末IDを含まない。期間中の重要操作の洗い出しと全セッション無効化（全員ログアウト）の手順も確かめる |
 
-教材の範囲：端末ID（`lab_device` Cookie）の照合は「Cookie だけが別の端末に渡った」場合を検知する一例で、端末ID ごと盗まれた場合は検知できません。パスワードの保存方式（salt 付き SHA-256）は教材用の簡略化です。通知（メール・チャット等への送信）は実装しておらず、`security_events` への記録までを扱います。
+教材の範囲：端末ID（`lab_device` Cookie）の照合は「Cookie だけが別の端末に渡った」場合を検知する一例で、端末ID ごと盗まれた場合は検知できません。パスワードの保存方式（salt 付き SHA-256）は教材用の簡略化です。通知（メール・チャット等への送信）は実装しておらず、`security_events` への記録までを扱います。ログインと再認証には試行回数の制限・一時ロックを実装していないため、乗っ取られたセッションから再認証 API でパスワードを総当たりされる余地が残ります（本番では回数制限と通知を併用してください）。入力検証エラー（`422`）も `no-store` を付け、送られた値は応答に含めません。コンテナの外向き通信は `db` が属する `backend` ネットワークだけを遮断しており、`app`・`gateway` はインターネットへ出られます。`cap_drop`・`read_only`・`no-new-privileges` などのコンテナ硬化と、`security_events`・`lab_sessions` の保持期限・削除は扱いません。
 
 ## 公式発表の事実と教材用に創作した実装の境界
 
@@ -84,6 +84,8 @@ app の問題（教材用）
 
 ### 1. 脆弱構成を起動して不具合を再現する
 
+この手順は **`main` ブランチ**で行います（`scripts/reproduce.sh` は `main` にだけあり、`solution` ブランチにはありません）。
+
 ```bash
 docker compose up -d --build
 ./scripts/reproduce.sh
@@ -98,6 +100,8 @@ docker compose up -d --build
 3. **重要操作の再認証層（`app/main.py`）**：`POST /api/me/bank`（振込先口座）と `POST /api/me/email`（メールアドレス）で、`current_password` による本人の再確認を必須にし、無い・誤りのときは変更せずに `403` を返すこと。
 4. **運用・監視層（`app/main.py`）**：セッションの端末ID（ログイン時に `lab_sessions.device_id` へ記録）とリクエストの `lab_device` Cookie が食い違ったら、そのセッションを無効化して `401` を返し、`security_events` に記録すること。重要操作（許可・拒否の両方）も `security_events` に記録し、氏名・メールアドレス・口座番号・トークンなどの値は書かないこと。
 
+修正したら、**必ず `docker compose down -v` してから `docker compose up -d --build` で作り直してください**。`gateway/nginx.conf` はバインドマウントのため `up -d --build` だけでは Nginx のコンテナが作り直されず古い設定のまま動くことがあり、`db/init.sql` はデータベースのボリュームを作る初回にしか反映されません。
+
 ### 3. 停止・ブランチ切り替え・答え合わせ
 
 `main` と `solution` は Compose プロジェクト名を分けています（`jusnity-lab-d54-main` / `jusnity-lab-d54-solution`）が、ホストのポートは同じです。**ブランチを切り替える前に必ず現在のブランチ側で `docker compose down -v` を実行してください**。
@@ -109,6 +113,8 @@ docker compose up -d --build
 ./scripts/verify_fixed.sh
 docker compose down -v
 ```
+
+`verify_fixed.sh` は `solution` の実装を前提にした厳密検証です（`/ready` の `variant` が `hardened-solution` であること、応答 JSON の完全一致、`security_events` の行の完全一致を確かめます）。そのため、**自分で直した `main` の確認には使えません**。自分の修正は、`reproduce.sh` が終了コード 1 で止まるようになったこと（不具合が再現しなくなったこと。ただし最初に再現しなかった検査で止まるため、残りの層は確かめません）に加えて、上の4観点を1つずつ `curl` などで確かめてください。
 
 ## 関連リンク（Jusnity）
 

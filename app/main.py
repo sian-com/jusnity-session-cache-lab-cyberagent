@@ -14,6 +14,7 @@ from html import escape
 
 import psycopg
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
@@ -145,17 +146,32 @@ def anomaly_json():
 
 
 def require_reauth(conn, sess: dict, current_password, target: str) -> bool:
-    """[層3] 重要操作の前に、本人のパスワードで再確認する。結果は許可・拒否とも記録する。"""
+    """[層3] 重要操作の前に、本人のパスワードで再確認する。拒否はここで記録する。
+    許可の記録は、変更の UPDATE と同じトランザクションの中で UPDATE の後に書く（apply_sensitive_change）。"""
     account = load_account(conn, sess["account_id"])
     if not account or not password_ok(account, current_password):
         record_event(conn, sess["account_id"], sess["session_id"], "sensitive_change", target, "denied_reauth")
         return False
-    record_event(conn, sess["account_id"], sess["session_id"], "sensitive_change", target, "allowed")
     return True
+
+
+def apply_sensitive_change(conn, sess: dict, target: str, sql: str, params: tuple):
+    """[層3・層4] 変更と「許可」の記録を1つのトランザクションにまとめる（どちらかだけが残らない）。"""
+    with conn.transaction():
+        conn.execute(sql, params)
+        record_event(conn, sess["account_id"], sess["session_id"], "sensitive_change", target, "allowed")
 
 
 def reauth_required_json():
     return personal_headers(JSONResponse({"detail": "reauthentication_required"}, status_code=403))
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    """[層2] 入力検証エラー（422）にも no-store を付け、送られた値（input・ctx）は応答に含めない。"""
+    errors = [{"loc": [str(x) for x in e.get("loc", ())], "msg": e.get("msg", ""), "type": e.get("type", "")}
+              for e in exc.errors()]
+    return personal_headers(JSONResponse({"detail": errors}, status_code=422))
 
 
 @app.get("/ready")
@@ -297,7 +313,8 @@ def update_bank(body: BankIn, request: Request):
             return unauthenticated_json()
         if not require_reauth(conn, sess, body.current_password, "bank_account"):
             return reauth_required_json()
-        conn.execute(
+        apply_sensitive_change(
+            conn, sess, "bank_account",
             "UPDATE lab_accounts SET bank_name = %s, branch_name = %s, account_number = %s, updated_at = now()"
             " WHERE account_id = %s",
             (body.bank_name, body.branch_name, body.account_number, sess["account_id"]),
@@ -315,7 +332,8 @@ def update_email(body: EmailIn, request: Request):
             return unauthenticated_json()
         if not require_reauth(conn, sess, body.current_password, "email"):
             return reauth_required_json()
-        conn.execute(
+        apply_sensitive_change(
+            conn, sess, "email",
             "UPDATE lab_accounts SET email = %s, updated_at = now() WHERE account_id = %s",
             (body.email, sess["account_id"]),
         )
