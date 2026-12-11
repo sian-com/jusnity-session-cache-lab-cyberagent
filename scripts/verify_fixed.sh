@@ -157,6 +157,22 @@ if set(published) != {"8080/tcp"} or len(b) != 1 or b[0].get("HostIp") != "127.0
 print(f"PASS [1b]: only the gateway is published, and only on 127.0.0.1:{port}.")
 PY
 
+# [1c] Set-Cookie を含む応答を保存しない設定（/campaigns は Set-Cookie を返さないため、HTTP では確かめられない）。
+# 実際に読み込まれている設定（nginx -T）で、アプリのヘッダーを無視する設定が無く、キャッシュする場所では
+# proxy_no_cache が $upstream_http_set_cookie を含むことを確かめる
+nginx_dump="$(docker compose exec -T gateway nginx -T 2>/dev/null)" || { echo "FAIL: could not read the running nginx config (nginx -T)" >&2; exit 1; }
+printf '%s\n' "$nginx_dump" | python3 -c '
+import re, sys
+conf = re.sub(r"#[^\n]*", "", sys.stdin.read())
+if re.search(r"\bproxy_ignore_headers\b", conf):
+    sys.exit("FAIL: proxy_ignore_headers is still set (the app Cache-Control / Set-Cookie would be ignored)")
+caches = re.findall(r"\bproxy_cache\s+(?!off\b)\S+\s*;", conf)
+no_cache = re.findall(r"\bproxy_no_cache\b([^;]*);", conf)
+if not caches or len(no_cache) < len(caches) or not all("$upstream_http_set_cookie" in x for x in no_cache):
+    sys.exit(f"FAIL: every cached location must set proxy_no_cache with $upstream_http_set_cookie (cache={caches}, no_cache={no_cache})")
+print("PASS [1c]: no proxy_ignore_headers, and every cached location refuses to store responses carrying Set-Cookie.")
+'
+
 echo "=== [2] Layer 2 (app headers, checked directly inside the app container without the gateway) ==="
 docker compose exec -T app python3 - <<'PY'
 import json, secrets, sys, urllib.error, urllib.request
